@@ -1,4 +1,4 @@
-"""NetSentinel SOC dashboard (Streamlit). Reads everything from the NetSentinel API, which serves stored
+﻿"""NetSentinel SOC dashboard (Streamlit). Reads everything from the NetSentinel API, which serves stored
 data only: nothing on these pages is simulated or hard-coded."""
 from __future__ import annotations
 import math
@@ -21,7 +21,7 @@ import streamlit as st
 import mfa_ui
 load_dotenv()
 
-API = os.getenv("NS_API_URL", "http://127.0.0.1:8000")
+API = (os.getenv("NS_API_URL") or "http://127.0.0.1:8000").strip().rstrip("/")
 TOKEN = os.getenv("NS_API_TOKEN", "")
 SEV_COLOR = {"Low": "#4fb286", "Medium": "#e3b341", "High": "#f0883e", "Critical": "#f85149"}
 SEVS = ["Critical", "High", "Medium", "Low"]
