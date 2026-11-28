@@ -3,6 +3,7 @@ It catches KeyErrors, pandas misuse and API-contract mistakes. It does NOT check
 import random
 import runpy
 import sys
+from pathlib import Path
 from unittest.mock import MagicMock
 from urllib.parse import parse_qs, urlparse
 
@@ -77,7 +78,8 @@ def fake_api(o):
 
 
 def run_page(page, o, logged_in=True):
-    saved = {k: sys.modules.get(k) for k in ("streamlit", "plotly", "plotly.express", "plotly.graph_objects", "requests")}
+    sys.path.insert(0, str(Path('dashboard').resolve()))
+    saved = {k: sys.modules.get(k) for k in ("streamlit", "streamlit.components", "streamlit.components.v1", "plotly", "plotly.express", "plotly.graph_objects", "requests")}
     st = MagicMock()
     st.session_state = ({"token": "test-session", "username": "tester", "role": "admin", "must_change": False}
                         if logged_in else {})
@@ -103,7 +105,7 @@ def run_page(page, o, logged_in=True):
     st.stop.side_effect = _Stop                         # like Streamlit: nothing after st.stop() runs
     req = MagicMock()
     req.get = fake_api(o)
-    sys.modules.update({"streamlit": st, "plotly": MagicMock(), "plotly.express": MagicMock(),
+    sys.modules.update({"streamlit": st, "streamlit.components": MagicMock(), "streamlit.components.v1": MagicMock(), "plotly": MagicMock(), "plotly.express": MagicMock(),
                         "plotly.graph_objects": MagicMock(), "requests": req})
     try:
         runpy.run_path("dashboard/app.py", run_name="__main__")
@@ -140,7 +142,7 @@ def test_every_endpoint_used_by_dashboard_exists_in_api():
     import re
     api = open("netsentinel/api.py", encoding="utf-8").read()
     routes = {(m.group(1).upper(), re.sub(r"\{[^}]+\}", "{}", m.group(2)))
-              for m in re.finditer(r'@app\.(get|post|put)\("([^"]+)"', api)}
+              for m in re.finditer(r'@app\.(get|post|put)\(\s*"([^"]+)"', api)}
     dash = open("dashboard/app.py", encoding="utf-8").read()
     used = {("GET", re.sub(r"\{[^}]+\}", "{}", p)) for p in re.findall(r'get\(f?"(/api/[^"?]+)"', dash)}
     used |= {(m.upper(), re.sub(r"\{[^}]+\}", "{}", p)) for m, p in re.findall(r'send\("(\w+)", f?"(/api/[^"]+)"', dash)}

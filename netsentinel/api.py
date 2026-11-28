@@ -6,6 +6,7 @@ Every route except /api/health and /api/auth/login also needs a logged-in user (
 from __future__ import annotations
 
 import hmac
+import os
 from contextlib import asynccontextmanager
 from typing import Any, Optional
 
@@ -60,7 +61,7 @@ def create_app(orch: Optional[Orchestrator] = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         if holder["orch"] is None:
-            holder["orch"] = Orchestrator()
+            holder["orch"] = Orchestrator(capture=os.getenv("NS_CLOUD_MODE", "false").strip().lower() not in {"1", "true", "yes", "on"})
         holder["orch"].start()
         try:
             yield

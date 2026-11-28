@@ -1,0 +1,40 @@
+﻿envVarGroups:
+  - name: netsentinel-shared
+    envVars:
+      - key: NS_API_TOKEN
+        generateValue: true
+
+services:
+  - type: web
+    name: netsentinel-api
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn netsentinel.api:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    disk:
+      name: netsentinel-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - fromGroup: netsentinel-shared
+      - key: NS_CLOUD_MODE
+        value: "true"
+      - key: NS_MFA_MONITOR_USB
+        value: "false"
+      - key: NS_DB_PATH
+        value: /var/data/netsentinel.db
+
+  - type: web
+    name: netsentinel-dashboard
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: streamlit run dashboard/app.py --server.address 0.0.0.0 --server.port $PORT
+    envVars:
+      - fromGroup: netsentinel-shared
+      - key: NS_API_URL
+        fromService:
+          name: netsentinel-api
+          type: web
+          envVarKey: RENDER_EXTERNAL_URL

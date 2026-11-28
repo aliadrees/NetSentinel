@@ -32,7 +32,7 @@ def test_scan_becomes_incident_with_evidence_and_explanation(db, settings):
     incs = db.list_incidents()
     assert len(incs) == 1
     i = incs[0]
-    assert i["severity"] in ("High", "Critical") and i["category"] == "Port Scan"
+    assert i["severity"] in ("High", "Critical") and i["category"] == "TCP SYN Port Scan"
     assert i["src_ip"] == "93.184.216.34" and i["dst_ip"] == "192.168.1.20" and i["status"] == "Open"
     conf, susp = " ".join(i["confirmed_evidence"]), " ".join(i["suspected_indicators"])
     assert "SYN-ACK" in conf and "192.168.1.20:22" in conf          # open services genuinely observed

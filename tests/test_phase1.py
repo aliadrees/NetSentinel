@@ -60,7 +60,7 @@ def test_insert_and_duplicate_ignored(db):
 
 def test_foreign_keys_and_severity_check(db):
     with pytest.raises(sqlite3.IntegrityError):  # FK: incident must exist
-        db.execute("INSERT INTO email_notifications VALUES ('N1','NOPE','t',NULL,'a@b.c','s','Pending',NULL,NULL)")
+        db.execute("INSERT INTO email_notifications VALUES ('N1','NOPE','t',NULL,'a@b.c','s','Pending',NULL,NULL,NULL)")
     with pytest.raises(sqlite3.IntegrityError):  # CHECK: severity enum
         db.execute("INSERT INTO incidents(incident_id,created_at,updated_at,src_ip,category,severity,threat_score)"
                    " VALUES ('I1','t','t','1.1.1.1','x','Bogus',0.5)")

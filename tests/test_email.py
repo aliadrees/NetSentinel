@@ -93,6 +93,7 @@ def test_retries_then_succeeds(mail_settings):
 
 
 def test_unconfigured_smtp_is_reported_clearly(settings, db):
+    settings = settings.model_copy(update={"smtp_user": "", "smtp_password": "", "admin_email": ""})
     a = EmailAlertAgent(db, settings, sender=lambda m: None)
     res = a.process(make_incident(db))
     assert res["status"] == "Failed" and "not configured" in res["error"]
