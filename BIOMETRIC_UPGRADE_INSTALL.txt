@@ -1,0 +1,16 @@
+NETSENTINEL BIOMETRIC WINDOW UPGRADE
+
+1. Stop NetSentinel before updating it.
+2. Back up your existing NetSentinel folder.
+3. Extract this ZIP to a temporary folder.
+4. Copy/merge the extracted NetSentinel project files over your existing project.
+5. KEEP your existing .env, data/netsentinel.db, data/mfa_secret.key, and recoverycode.txt.
+   They are intentionally not included in this ZIP because they may contain secrets, account data,
+   encryption keys, or one-time recovery codes. Do not replace them with empty/new files.
+6. In your existing virtual environment, install/update dependencies:
+      python -m pip install -r requirements.txt
+7. Start NetSentinel normally.
+
+The login and fingerprint binding screens use a Streamlit modal when Streamlit 1.35+ is installed.
+The face step is the existing NetSentinel webcam face + liveness check, NOT Windows Hello Face.
+The fingerprint step uses the existing Windows Biometric Framework integration.
