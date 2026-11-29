@@ -6,13 +6,17 @@ Every route except /api/health and /api/auth/login also needs a logged-in user (
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import os
+from datetime import datetime
 from contextlib import asynccontextmanager
 from typing import Any, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
+
+from netsentinel.schemas import NetworkEvent
 
 from netsentinel import services
 from netsentinel.mfa.routes import build_router as build_mfa_router
@@ -53,6 +57,52 @@ class UnblockReq(BaseModel):
 class StatusReq(BaseModel):
     status: str
     actor: str = "admin"
+
+
+class AgentEventBatch(BaseModel):
+    events: list[NetworkEvent] = Field(min_length=1, max_length=200)
+
+    @field_validator("events")
+    @classmethod
+    def validate_events(cls, events):
+        allowed_protocols = {"TCP", "UDP", "ICMP", "ICMPV6", "ARP", "OTHER"}
+
+        for event in events:
+            try:
+                ipaddress.ip_address(event.src_ip)
+                ipaddress.ip_address(event.dst_ip)
+            except ValueError as exc:
+                raise ValueError("invalid source or destination IP address") from exc
+
+            for port in (event.src_port, event.dst_port):
+                if port is not None and not 0 <= port <= 65535:
+                    raise ValueError("port must be between 0 and 65535")
+
+            if not 0 <= event.length <= 1_000_000:
+                raise ValueError("packet length is outside allowed range")
+
+            if event.ttl is not None and not 0 <= event.ttl <= 255:
+                raise ValueError("TTL must be between 0 and 255")
+
+            if event.protocol.upper() not in allowed_protocols:
+                raise ValueError("unsupported protocol")
+
+            try:
+                timestamp = datetime.fromisoformat(
+                    event.timestamp.replace("Z", "+00:00")
+                )
+                if timestamp.tzinfo is None:
+                    raise ValueError("timestamp must include a timezone")
+            except ValueError as exc:
+                raise ValueError("timestamp must be valid ISO-8601 with timezone") from exc
+
+            if event.tcp_flags is not None and len(event.tcp_flags) > 16:
+                raise ValueError("tcp_flags is too long")
+
+            if event.iface is not None and len(event.iface) > 128:
+                raise ValueError("interface name is too long")
+
+        return events
 
 
 def create_app(orch: Optional[Orchestrator] = None) -> FastAPI:
@@ -212,6 +262,9 @@ def create_app(orch: Optional[Orchestrator] = None) -> FastAPI:
     def sysmon_events(
         limit: int = Query(200, ge=1, le=1000)
     ):
+        # Cloud host telemetry is not endpoint-device telemetry.
+        if os.getenv("NS_CLOUD_MODE", "false").strip().lower() in {"1", "true", "yes", "on"}:
+            raise HTTPException(403, "This endpoint is available only in local mode; endpoint telemetry is not forwarded to cloud.")
         from netsentinel.sysmon import collect_sysmon
 
         result = collect_sysmon(limit)
@@ -230,6 +283,9 @@ def create_app(orch: Optional[Orchestrator] = None) -> FastAPI:
 
     @app.post("/api/sysmon/refresh")
     def sysmon_refresh(sess: dict = Depends(admin)):
+        # Cloud host telemetry is not endpoint-device telemetry.
+        if os.getenv("NS_CLOUD_MODE", "false").strip().lower() in {"1", "true", "yes", "on"}:
+            raise HTTPException(403, "This endpoint is available only in local mode; endpoint telemetry is not forwarded to cloud.")
         import os
         import getpass
         import subprocess
@@ -273,6 +329,9 @@ def create_app(orch: Optional[Orchestrator] = None) -> FastAPI:
 
     @app.get("/api/security-posture", dependencies=D)
     def security_posture():
+        # Cloud host telemetry is not endpoint-device telemetry.
+        if os.getenv("NS_CLOUD_MODE", "false").strip().lower() in {"1", "true", "yes", "on"}:
+            raise HTTPException(403, "This endpoint is available only in local mode; endpoint telemetry is not forwarded to cloud.")
         from netsentinel.sysmon import security_posture
         return security_posture()
 
@@ -284,6 +343,9 @@ def create_app(orch: Optional[Orchestrator] = None) -> FastAPI:
         destination_ip: str = "",
         destination_port: str = ""
     ):
+        # Cloud host telemetry is not endpoint-device telemetry.
+        if os.getenv("NS_CLOUD_MODE", "false").strip().lower() in {"1", "true", "yes", "on"}:
+            raise HTTPException(403, "This endpoint is available only in local mode; endpoint telemetry is not forwarded to cloud.")
         from netsentinel.sysmon import explain_event
 
         return explain_event({
@@ -300,10 +362,16 @@ def create_app(orch: Optional[Orchestrator] = None) -> FastAPI:
     def fim_events(
         limit: int = Query(200, ge=1, le=2000)
     ):
+        # Cloud host telemetry is not endpoint-device telemetry.
+        if os.getenv("NS_CLOUD_MODE", "false").strip().lower() in {"1", "true", "yes", "on"}:
+            raise HTTPException(403, "This endpoint is available only in local mode; endpoint telemetry is not forwarded to cloud.")
         return o().fim.recent(limit)
 
     @app.post("/api/fim/scan")
     def fim_scan(sess: dict = Depends(admin)):
+        # Cloud host telemetry is not endpoint-device telemetry.
+        if os.getenv("NS_CLOUD_MODE", "false").strip().lower() in {"1", "true", "yes", "on"}:
+            raise HTTPException(403, "This endpoint is available only in local mode; endpoint telemetry is not forwarded to cloud.")
         if not o().s.fim_paths:
             raise HTTPException(400, "no watched paths configured")
 
@@ -322,6 +390,9 @@ def create_app(orch: Optional[Orchestrator] = None) -> FastAPI:
 
     @app.get("/api/status", dependencies=D)
     def status():
+        # Cloud host telemetry is not endpoint-device telemetry.
+        if os.getenv("NS_CLOUD_MODE", "false").strip().lower() in {"1", "true", "yes", "on"}:
+            raise HTTPException(403, "This endpoint is available only in local mode; endpoint telemetry is not forwarded to cloud.")
         return o().status()
 
     @app.get("/api/overview", dependencies=D)
@@ -329,7 +400,7 @@ def create_app(orch: Optional[Orchestrator] = None) -> FastAPI:
         minutes: int = Query(5, ge=1, le=1440),
         anchor: Optional[str] = Anchor
     ):
-        return services.overview(o().db, minutes, anchor)
+        return services.overview(o().db, minutes, anchor, scope_device_id())
 
     @app.get("/api/traffic", dependencies=D)
     def traffic(
@@ -338,7 +409,7 @@ def create_app(orch: Optional[Orchestrator] = None) -> FastAPI:
         anchor: Optional[str] = Anchor
     ):
         return services.traffic_series(
-            o().db, minutes, bucket_s, anchor
+            o().db, minutes, bucket_s, anchor, scope_device_id()
         )
 
     @app.get("/api/protocol-series", dependencies=D)
@@ -348,7 +419,7 @@ def create_app(orch: Optional[Orchestrator] = None) -> FastAPI:
         anchor: Optional[str] = Anchor
     ):
         return services.protocol_series(
-            o().db, minutes, bucket_s, anchor
+            o().db, minutes, bucket_s, anchor, scope_device_id()
         )
 
     @app.get("/api/protocols", dependencies=D)
@@ -356,7 +427,7 @@ def create_app(orch: Optional[Orchestrator] = None) -> FastAPI:
         minutes: int = Mins,
         anchor: Optional[str] = Anchor
     ):
-        return services.protocols(o().db, minutes, anchor)
+        return services.protocols(o().db, minutes, anchor, scope_device_id())
 
     @app.get("/api/top-talkers", dependencies=D)
     def top_talkers(
@@ -364,7 +435,7 @@ def create_app(orch: Optional[Orchestrator] = None) -> FastAPI:
         anchor: Optional[str] = Anchor
     ):
         return services.top_talkers(
-            o().db, minutes, 10, anchor
+            o().db, minutes, 10, anchor, scope_device_id()
         )
 
     @app.get("/api/top-ports", dependencies=D)
@@ -373,7 +444,7 @@ def create_app(orch: Optional[Orchestrator] = None) -> FastAPI:
         anchor: Optional[str] = Anchor
     ):
         return services.top_ports(
-            o().db, minutes, 10, anchor
+            o().db, minutes, 10, anchor, scope_device_id()
         )
 
     @app.get("/api/packet-sizes", dependencies=D)
@@ -381,40 +452,70 @@ def create_app(orch: Optional[Orchestrator] = None) -> FastAPI:
         minutes: int = Mins,
         anchor: Optional[str] = Anchor
     ):
-        return services.packet_sizes(o().db, minutes, anchor)
+        return services.packet_sizes(o().db, minutes, anchor, scope_device_id())
 
     @app.get("/api/events", dependencies=D)
     def events(
         limit: int = Query(100, ge=1, le=1000)
     ):
-        return o().db.recent_events(limit)
+        return o().db.recent_events(limit, device_id=scope_device_id())
 
     # Dedicated time-window endpoint for accurate SYN detection
     @app.get("/api/events/recent", dependencies=D)
     def recent_events(
         seconds: int = Query(60, ge=1, le=300)
     ):
-        return o().db.recent_events_since(seconds)
+        return o().db.recent_events_since(seconds, device_id=scope_device_id())
+
+    # Dedicated HTTPS ingestion endpoint for authenticated Windows agents.
+    def scope_device_id() -> Optional[str]:
+        cloud = os.getenv("NS_CLOUD_MODE", "false").strip().lower() in {"1", "true", "yes", "on"}
+        if not cloud:
+            return None
+        device_id = os.getenv("NS_DASHBOARD_DEVICE_ID", "").strip()
+        if not device_id:
+            raise HTTPException(503, "dashboard device scope is not configured")
+        return device_id
+
+    def agent_token(x_agent_token: Optional[str] = Header(default=None)) -> str:
+        expected = os.getenv("NS_AGENT_TOKEN", "").strip()
+        if not expected:
+            raise HTTPException(503, "agent ingestion is not configured")
+        if not hmac.compare_digest(x_agent_token or "", expected):
+            raise HTTPException(401, "invalid or missing X-Agent-Token")
+        cloud = os.getenv("NS_CLOUD_MODE", "false").strip().lower() in {"1", "true", "yes", "on"}
+        device_id = os.getenv("NS_AGENT_DEVICE_ID", "").strip()
+        if cloud and not device_id:
+            raise HTTPException(503, "agent device identity is not configured")
+        return device_id or "local-agent"
+
+    @app.post("/api/agent/events")
+    def ingest_agent_events(
+        req: AgentEventBatch,
+        device_id: str = Depends(agent_token)
+    ):
+        o().ingest(req.events, device_id=device_id)
+        return {"accepted": len(req.events), "status": "received"}
 
     @app.get("/api/suspicious-ips", dependencies=D)
     def suspicious():
-        return services.suspicious_ips(o().db)
+        return services.suspicious_ips(o().db, device_id=scope_device_id())
 
     @app.get("/api/severity-counts", dependencies=D)
     def severity_counts():
-        return services.severity_counts(o().db)
+        return services.severity_counts(o().db, scope_device_id())
 
     @app.get("/api/detections", dependencies=D)
     def detections(
         limit: int = Query(200, ge=1, le=2000)
     ):
-        return o().db.recent_scores(limit)
+        return o().db.recent_scores(limit, device_id=scope_device_id())
 
     @app.get("/api/agents", dependencies=D)
     def agents():
         return {
             "live": o().status(),
-            "history": services.agent_summary(o().db)
+            "history": services.agent_summary(o().db, scope_device_id())
         }
 
     @app.get("/api/activities", dependencies=D)
@@ -422,7 +523,7 @@ def create_app(orch: Optional[Orchestrator] = None) -> FastAPI:
         limit: int = Query(200, ge=1, le=2000),
         agent: Optional[str] = None
     ):
-        return o().db.recent_activities(limit, agent)
+        return o().db.recent_activities(limit, agent, device_id=scope_device_id())
 
     # -------------------------------------------------- incidents
 
@@ -435,12 +536,13 @@ def create_app(orch: Optional[Orchestrator] = None) -> FastAPI:
         return o().db.list_incidents(
             limit,
             status,
-            severity
+            severity,
+            device_id=scope_device_id()
         )
 
     @app.get("/api/incidents/{incident_id}", dependencies=D)
     def incident(incident_id: str):
-        d = services.incident_detail(o().db, incident_id)
+        d = services.incident_detail(o().db, incident_id, scope_device_id())
 
         if not d:
             raise HTTPException(404, "incident not found")
@@ -461,12 +563,13 @@ def create_app(orch: Optional[Orchestrator] = None) -> FastAPI:
         ):
             raise HTTPException(400, "invalid status")
 
-        if not o().db.get_incident(incident_id):
+        if not o().db.get_incident(incident_id, device_id=scope_device_id()):
             raise HTTPException(404, "incident not found")
 
         o().db.update_incident(
             incident_id,
-            {"status": req.status}
+            {"status": req.status},
+            device_id=scope_device_id()
         )
 
         o().db.audit(
@@ -484,11 +587,11 @@ def create_app(orch: Optional[Orchestrator] = None) -> FastAPI:
     def emails(
         limit: int = Query(200, ge=1, le=2000)
     ):
-        return o().db.list_notifications(limit)
+        return o().db.list_notifications(limit, device_id=scope_device_id())
 
     @app.get("/api/emails/stats", dependencies=D)
     def email_stats():
-        return services.email_stats(o().db)
+        return services.email_stats(o().db, scope_device_id())
 
     @app.post("/api/emails/test")
     def email_test(
@@ -504,8 +607,8 @@ def create_app(orch: Optional[Orchestrator] = None) -> FastAPI:
         limit: int = Query(200, ge=1, le=2000)
     ):
         return {
-            "actions": o().db.list_actions(limit),
-            "active_blocks": o().responder.active_blocks(),
+            "actions": o().db.list_actions(limit, device_id=scope_device_id()),
+            "active_blocks": o().responder.active_blocks(device_id=scope_device_id()),
             "blocking_enabled": o().responder.blocking_enabled()
         }
 
@@ -526,7 +629,8 @@ def create_app(orch: Optional[Orchestrator] = None) -> FastAPI:
         return _check(
             o().responder.approve(
                 action_id,
-                sess["username"]
+                sess["username"],
+                device_id=scope_device_id()
             )
         )
 
@@ -540,7 +644,8 @@ def create_app(orch: Optional[Orchestrator] = None) -> FastAPI:
             o().responder.reject(
                 action_id,
                 sess["username"],
-                req.reason
+                req.reason,
+                device_id=scope_device_id()
             )
         )
 
@@ -552,7 +657,8 @@ def create_app(orch: Optional[Orchestrator] = None) -> FastAPI:
         return _check(
             o().responder.unblock(
                 req.ip,
-                sess["username"]
+                sess["username"],
+                device_id=scope_device_id()
             )
         )
 
@@ -562,6 +668,9 @@ def create_app(orch: Optional[Orchestrator] = None) -> FastAPI:
     def audit(
         limit: int = Query(200, ge=1, le=2000)
     ):
+        # Cloud host telemetry is not endpoint-device telemetry.
+        if os.getenv("NS_CLOUD_MODE", "false").strip().lower() in {"1", "true", "yes", "on"}:
+            raise HTTPException(403, "This endpoint is available only in local mode; endpoint telemetry is not forwarded to cloud.")
         return o().db.recent_audit(limit)
 
     @app.get("/api/settings", dependencies=D)
@@ -584,14 +693,17 @@ def create_app(orch: Optional[Orchestrator] = None) -> FastAPI:
     @app.get("/api/metrics", dependencies=D)
     def metrics():
         return {
-            "evaluation": o().db.get_setting("evaluation_results"),
-            "email": services.email_stats(o().db)
+            "evaluation": None if scope_device_id() is not None else o().db.get_setting("evaluation_results"),
+            "email": services.email_stats(o().db, scope_device_id())
         }
 
     @app.get("/api/logs", dependencies=D)
     def logs(
         lines: int = Query(200, ge=1, le=2000)
     ):
+        # Cloud host telemetry is not endpoint-device telemetry.
+        if os.getenv("NS_CLOUD_MODE", "false").strip().lower() in {"1", "true", "yes", "on"}:
+            raise HTTPException(403, "This endpoint is available only in local mode; endpoint telemetry is not forwarded to cloud.")
         return {
             "lines": services.log_tail(o().s.log_file, lines)
         }
@@ -603,7 +715,7 @@ def create_app(orch: Optional[Orchestrator] = None) -> FastAPI:
     )
     def export(table: str):
         try:
-            return services.export_csv(o().db, table)
+            return services.export_csv(o().db, table, device_id=scope_device_id())
         except ValueError:
             raise HTTPException(404, "unknown table")
 

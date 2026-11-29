@@ -94,16 +94,28 @@ class Orchestrator:
                  sender: Optional[Callable] = None, runner: Optional[Callable] = None,
                  synchronous: bool = False):
         self.s = settings or get_settings()
-        self.db = Database(self.s.db_path)
+        cloud_mode = os.getenv("NS_CLOUD_MODE", "false").strip().lower() in {"1", "true", "yes", "on"}
+        require_existing = (
+            not cloud_mode
+            and os.getenv("NS_REQUIRE_EXISTING_DB", "false").strip().lower()
+            in {"1", "true", "yes", "on"}
+        )
+        self.db = Database(self.s.db_path, require_existing=require_existing)
         self.synchronous = synchronous            # tests: no threads, every step runs inline
         self.started = False
         self.capture_error: Optional[str] = None
         self._load_overrides()
 
         self.monitor = None
+        self.forwarder = None
+        cloud_mode = os.getenv("NS_CLOUD_MODE", "false").strip().lower() in ("1", "true", "yes", "on")
         if capture or replay:
             from netsentinel.agents.monitor import MonitoringAgent   # imported lazily (needs Scapy/Npcap)
             self.monitor = MonitoringAgent(self.db, self.s, offline=replay)
+        if (capture and not replay and not self.synchronous and not cloud_mode
+                and os.getenv("NS_AGENT_TOKEN", "").strip()):
+            from netsentinel.agents.forwarder import RailwayEventForwarder
+            self.forwarder = RailwayEventForwarder()
         self.detector = ThreatDetectionAgent(self.db, self.s)
         self.investigator = InvestigationAgent(self.db, self.s)
         self.emailer = EmailAlertAgent(self.db, self.s, sender)
@@ -119,6 +131,8 @@ class Orchestrator:
     def _wire(self) -> None:
         if self.monitor:
             self.monitor.subscribe(self.detector.enqueue if not self.synchronous else self.detector.handle_batch)
+        if self.monitor and self.forwarder:
+            self.monitor.subscribe(self.forwarder.submit)
         if self.synchronous:
             self.detector.subscribe(self.investigator.investigate)
             self.investigator.subscribe(self._email_now)
@@ -146,13 +160,13 @@ class Orchestrator:
         if self.emailer.should_alert(inc, change):
             self.emailer.process(inc["incident_id"])
 
-    def ingest(self, events: list) -> None:
-        """Store events and push them through detection (used when there is no live capture)."""
-        self.db.insert_events(events)
+    def ingest(self, events: list, device_id: Optional[str] = None) -> None:
+        """Store and analyze events under the authenticated device identity."""
+        self.db.insert_events(events, device_id=device_id)
         if self.synchronous:
-            self.detector.handle_batch(events)
+            self.detector.handle_batch(events, device_id=device_id)
         else:
-            self.detector.enqueue(events)
+            self.detector.enqueue(events, device_id=device_id)
 
     # ------------------------------------------------------------------ lifecycle
     def start(self) -> None:
@@ -166,6 +180,12 @@ class Orchestrator:
             self.investigator.start()
             self.detector.start()
             self.fim.start()
+        if self.forwarder:
+            try:
+                self.forwarder.start()
+            except Exception:
+                log.exception("could not start Railway event forwarder")
+                self.forwarder = None
         if self.monitor:
             try:
                 self.monitor.start()
@@ -193,6 +213,11 @@ class Orchestrator:
                     agent.stop()
                 except Exception:
                     log.exception("error stopping %s", agent.name)
+        if self.forwarder:
+            try:
+                self.forwarder.stop()
+            except Exception:
+                log.exception("error stopping Railway event forwarder")
         self.started = False
 
     def status(self) -> dict:

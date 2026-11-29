@@ -136,8 +136,8 @@ class ResponseAgent(BaseAgent):
         return None
 
     # ------------------------------------------------------------------ administrator decisions
-    def approve(self, action_id: str, actor: str = "admin") -> dict:
-        a = self.db.get_action(action_id)
+    def approve(self, action_id: str, actor: str = "admin", device_id=None) -> dict:
+        a = self.db.get_action(action_id, device_id=device_id)
         if not a:
             return {"ok": False, "error": "unknown action"}
         if a["action_type"] != "BlockIP" or a["status"] not in ("PendingApproval", "Approved"):
@@ -182,8 +182,8 @@ class ResponseAgent(BaseAgent):
         self.activity("block_failed", "ERROR", incident_id=a["incident_id"], ip=ip, output=out)
         return {"ok": False, "error": f"firewall command failed: {out}"}
 
-    def reject(self, action_id: str, actor: str = "admin", reason: str = "") -> dict:
-        a = self.db.get_action(action_id)
+    def reject(self, action_id: str, actor: str = "admin", reason: str = "", device_id=None) -> dict:
+        a = self.db.get_action(action_id, device_id=device_id)
         if not a or a["status"] != "PendingApproval":
             return {"ok": False, "error": "action not found or not pending"}
         self.db.update("response_actions", "action_id", action_id,
@@ -192,16 +192,26 @@ class ResponseAgent(BaseAgent):
         self.stats["rejected"] += 1
         return {"ok": True}
 
-    def active_blocks(self) -> list[dict]:
-        return self.db.query("SELECT * FROM response_actions WHERE action_type='BlockIP' AND status='Executed' "
-                             "ORDER BY executed_at DESC")
+    def active_blocks(self, device_id=None) -> list[dict]:
+        if device_id is None:
+            return self.db.query(
+                "SELECT * FROM response_actions WHERE action_type='BlockIP' AND status='Executed' "
+                "ORDER BY executed_at DESC"
+            )
+        return self.db.query(
+            "SELECT ra.* FROM response_actions ra "
+            "JOIN incidents i ON i.incident_id=ra.incident_id "
+            "WHERE ra.action_type='BlockIP' AND ra.status='Executed' AND i.device_id=? "
+            "ORDER BY ra.executed_at DESC",
+            (device_id,)
+        )
 
-    def unblock(self, ip: str, actor: str = "admin") -> dict:
+    def unblock(self, ip: str, actor: str = "admin", device_id=None) -> dict:
         try:
             ipaddress.ip_address(ip)
         except ValueError:
             return {"ok": False, "error": "not a valid IP address"}
-        rows = [r for r in self.active_blocks() if r["target_ip"] == ip]
+        rows = [r for r in self.active_blocks(device_id=device_id) if r["target_ip"] == ip]
         if not rows:
             return {"ok": False, "error": f"no active NetSentinel block for {ip}"}
         cmd = self._commands("unblock", ip)

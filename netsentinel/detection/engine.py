@@ -65,6 +65,7 @@ class Detection:
     window_start: Optional[str] = None
     window_end: Optional[str] = None
     event_ids: list = field(default_factory=list)
+    device_id: Optional[str] = None
 
     def as_dict(self) -> dict:
         return dict(self.__dict__)

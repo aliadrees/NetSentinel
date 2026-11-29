@@ -77,32 +77,43 @@ class InvestigationAgent(BaseAgent):
             self.log.warning("investigation queue full; detection dropped")
 
     # ------------------------------------------------------------------ evidence gathering
-    def _gather(self, src: str, since: str) -> dict:
-        scores = self.db.recent_scores(500, src_ip=src, since=since)
+    def _gather(self, src: str, since: str, device_id: Optional[str] = None) -> dict:
+        scores = self.db.recent_scores(500, src_ip=src, since=since, device_id=device_id)
         starts = [r["window_start"] for r in scores if r["window_start"]]
         ends = [r["window_end"] for r in scores if r["window_end"]]
         w0, w1 = (min(starts), max(ends)) if starts and ends else (None, None)
         facts: dict = {"scores": scores, "w0": w0, "w1": w1}
         if not w0:
             return facts
+
         lo = (datetime.fromisoformat(w0) - timedelta(seconds=2)).isoformat(timespec="microseconds")
         hi = (datetime.fromisoformat(w1) + timedelta(seconds=5)).isoformat(timespec="microseconds")
+        scope = " AND device_id=?" if device_id is not None else ""
+        scope_params = [device_id] if device_id is not None else []
+
         facts["out"] = self.db.query(
             "SELECT COUNT(*) pkts, COALESCE(SUM(length),0) bytes, COUNT(DISTINCT dst_ip) hosts, "
             "COUNT(DISTINCT dst_port) ports, MIN(timestamp) first_ts, MAX(timestamp) last_ts "
-            "FROM network_events WHERE src_ip=? AND timestamp BETWEEN ? AND ?", (src, lo, hi))[0]
+            "FROM network_events WHERE src_ip=? AND timestamp BETWEEN ? AND ?" + scope,
+            [src, lo, hi, *scope_params])[0]
+
         facts["scan_totals"] = {}
         for tgt in {r["details"].get("target_ip") for r in scores if r["detector"] == "port_scan"}:
             if tgt:
                 facts["scan_totals"][tgt] = self.db.query(
                     "SELECT COUNT(DISTINCT dst_port) n FROM network_events WHERE src_ip=? AND dst_ip=? "
-                    "AND timestamp BETWEEN ? AND ?", (src, tgt, lo, hi))[0]["n"]
+                    "AND timestamp BETWEEN ? AND ?" + scope,
+                    [src, tgt, lo, hi, *scope_params])[0]["n"]
+
         facts["replies"] = self.db.query(
             "SELECT tcp_flags, COUNT(*) n FROM network_events WHERE dst_ip=? AND protocol='TCP' "
-            "AND tcp_flags IN ('SA','RA','R') AND timestamp BETWEEN ? AND ? GROUP BY tcp_flags", (src, lo, hi))
+            "AND tcp_flags IN ('SA','RA','R') AND timestamp BETWEEN ? AND ?" + scope +
+            " GROUP BY tcp_flags", [src, lo, hi, *scope_params])
+
         facts["open"] = self.db.query(
             "SELECT DISTINCT src_ip, src_port FROM network_events WHERE dst_ip=? AND protocol='TCP' "
-            "AND tcp_flags='SA' AND timestamp BETWEEN ? AND ? ORDER BY src_port LIMIT 25", (src, lo, hi))
+            "AND tcp_flags='SA' AND timestamp BETWEEN ? AND ?" + scope +
+            " ORDER BY src_port LIMIT 25", [src, lo, hi, *scope_params])
         return facts
 
     # ------------------------------------------------------------------ analysis
@@ -221,11 +232,12 @@ class InvestigationAgent(BaseAgent):
         if det.score < MIN_INCIDENT_SCORE:
             self.stats["below_threshold"] += 1
             return None
-        existing = self.db.find_open_incident(src, _ago(self.s.correlation_window_seconds))
+        existing = self.db.find_open_incident(
+            src, _ago(self.s.correlation_window_seconds), device_id=det.device_id)
         since = existing["created_at"] if existing else _ago(self.s.correlation_window_seconds)
         self.activity("investigation_started", incident_id=existing["incident_id"] if existing else None,
                       src_ip=src, trigger=det.detector, step="collecting stored packet metadata and detector history")
-        facts = self._gather(src, since)
+        facts = self._gather(src, since, device_id=det.device_id)
         dets = facts["scores"] or [det.as_dict()]
         res = self._analyze(src, dets, facts)
 
@@ -245,10 +257,11 @@ class InvestigationAgent(BaseAgent):
                 "incident_id": iid, "created_at": now, "updated_at": now, "src_ip": src, "dst_ip": res["dst_ip"],
                 "category": res["category"], "severity": res["severity"], "threat_score": res["score"],
                 "status": "Open", "confirmed_evidence": res["confirmed"], "suspected_indicators": res["suspected"],
-                "summary": res["summary"], "recommendation": res["recommendation"]})
+                "summary": res["summary"], "recommendation": res["recommendation"],
+                "device_id": det.device_id})
             self.stats["incidents_created"] += 1
-        linked = self.db.link_events(iid, det.event_ids)
-        inc = self.db.get_incident(iid)
+        linked = self.db.link_events(iid, det.event_ids, device_id=det.device_id)
+        inc = self.db.get_incident(iid, device_id=det.device_id)
         self.activity(f"incident_{change}", incident_id=iid, severity=inc["severity"], score=inc["threat_score"],
                       category=inc["category"], correlated_detectors=sorted({d["detector"] for d in dets}),
                       evidence_items=len(res["confirmed"]), linked_events=linked, reasoning=res["reasons"])

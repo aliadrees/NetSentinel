@@ -19,10 +19,29 @@ MFA_SCHEMA_PATH = Path(__file__).with_name("mfa_schema.sql")     # USB + face au
 
 
 class Database:
-    def __init__(self, path: str):
+    def __init__(self, path: str, require_existing: bool = False):
         self.path = path
-        if path != ":memory:":
+
+        if require_existing and path != ":memory:":
+            if not os.path.isfile(path):
+                raise FileNotFoundError(
+                    f"Configured NetSentinel database is missing: {path}. "
+                    "Refusing to create a replacement database."
+                )
+            check = sqlite3.connect(path, timeout=10)
+            try:
+                result = check.execute("PRAGMA integrity_check").fetchone()
+                if not result or result[0] != "ok":
+                    raise RuntimeError(
+                        f"Database integrity check failed: {result[0] if result else 'no result'}. "
+                        "Refusing to initialize or modify this database."
+                    )
+            finally:
+                check.close()
+
+        if path != ":memory:" and not require_existing:
             os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+
         self.init_schema()
 
     @contextmanager
@@ -44,6 +63,12 @@ class Database:
             c.execute("PRAGMA journal_mode = WAL")
             c.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
             self._ensure_column(c, "email_notifications", "severity", "TEXT")  # added after Phase 1
+            self._ensure_column(c, "network_events", "device_id", "TEXT")
+            self._ensure_column(c, "threat_scores", "device_id", "TEXT")
+            self._ensure_column(c, "incidents", "device_id", "TEXT")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_events_device_ts ON network_events(device_id, timestamp)")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_scores_device_ts ON threat_scores(device_id, timestamp)")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_inc_device_created ON incidents(device_id, created_at)")
             c.executescript(MFA_SCHEMA_PATH.read_text(encoding="utf-8"))      # MFA tables (idempotent)
             self._migrate_auth_attempts_fingerprint_stage(c)
 
@@ -92,49 +117,45 @@ class Database:
             c.execute(sql, tuple(params))
 
     # ---- network events ----
-    def insert_events(self, events: list[NetworkEvent]) -> int:
+    def insert_events(self, events: list[NetworkEvent], device_id: Optional[str] = None) -> int:
         if not events:
             return 0
         rows = [
             (e.event_id, e.timestamp, e.src_ip, e.dst_ip, e.src_port, e.dst_port,
-             e.protocol, e.tcp_flags, e.length, e.ttl, e.iface)
+             e.protocol, e.tcp_flags, e.length, e.ttl, e.iface, device_id)
             for e in events
         ]
         with self.connect() as c:
             c.executemany(
-                "INSERT OR IGNORE INTO network_events VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows
+                """INSERT OR IGNORE INTO network_events
+                   (event_id,timestamp,src_ip,dst_ip,src_port,dst_port,protocol,tcp_flags,
+                    length,ttl,iface,device_id)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""", rows
             )
         return len(rows)
 
-   
-    def recent_events(self, limit: int = 200) -> list[dict]:
+    def recent_events(self, limit: int = 200, device_id: Optional[str] = None) -> list[dict]:
+        if device_id is None:
+            return self.query("SELECT * FROM network_events ORDER BY timestamp DESC LIMIT ?", (limit,))
         return self.query(
-            """
-            SELECT *
-            FROM network_events
-            ORDER BY timestamp DESC
-            LIMIT ?
-            """,
-            (limit,)
-        )
+            "SELECT * FROM network_events WHERE device_id=? ORDER BY timestamp DESC LIMIT ?",
+            (device_id, limit))
 
-    def recent_events_since(self, seconds: int = 60) -> list[dict]:
-        return self.query(
-            """
-            SELECT *
-            FROM network_events
-            WHERE timestamp >= strftime(
-                '%Y-%m-%dT%H:%M:%f',
-                'now',
-                ?
-            )
-            ORDER BY timestamp DESC
-            """,
-            (f"-{seconds} seconds",)
-        )
+    def recent_events_since(self, seconds: int = 60, device_id: Optional[str] = None) -> list[dict]:
+        sql = """SELECT * FROM network_events WHERE timestamp >=
+                 strftime('%Y-%m-%dT%H:%M:%f','now',?)"""
+        params = [f"-{seconds} seconds"]
+        if device_id is not None:
+            sql += " AND device_id=?"
+            params.append(device_id)
+        return self.query(sql + " ORDER BY timestamp DESC", params)
 
-    def count_events(self) -> int:
-        return self.query("SELECT COUNT(*) AS n FROM network_events")[0]["n"]
+    def count_events(self, device_id: Optional[str] = None) -> int:
+        if device_id is None:
+            sql, params = "SELECT COUNT(*) AS n FROM network_events", ()
+        else:
+            sql, params = "SELECT COUNT(*) AS n FROM network_events WHERE device_id=?", (device_id,)
+        return self.query(sql, params)[0]["n"]
 
     # ---- agent activity / audit / settings ----
     def log_activity(self, agent: str, action: str, level: str = "INFO",
@@ -187,15 +208,19 @@ class Database:
             "detector": det["detector"], "category": det["category"], "score": float(det["score"]),
             "window_start": det.get("window_start"), "window_end": det.get("window_end"),
             "details": json.dumps(det.get("details") or {}, default=str),
+            "device_id": det.get("device_id"),
         })
         return sid
 
-    def recent_scores(self, limit: int = 200, src_ip: Optional[str] = None, since: Optional[str] = None) -> list[dict]:
+    def recent_scores(self, limit: int = 200, src_ip: Optional[str] = None,
+                      since: Optional[str] = None, device_id: Optional[str] = None) -> list[dict]:
         sql, p = "SELECT * FROM threat_scores WHERE 1=1", []
         if src_ip:
             sql += " AND src_ip=?"; p.append(src_ip)
         if since:
             sql += " AND timestamp>=?"; p.append(since)
+        if device_id is not None:
+            sql += " AND device_id=?"; p.append(device_id)
         rows = self.query(sql + " ORDER BY timestamp DESC LIMIT ?", [*p, limit])
         for r in rows:
             r["details"] = json.loads(r["details"]) if r["details"] else {}
@@ -215,7 +240,9 @@ class Database:
             row[k] = json.dumps(row.get(k) or [])
         self.insert("incidents", row)
 
-    def update_incident(self, incident_id: str, fields: dict) -> None:
+    def update_incident(self, incident_id: str, fields: dict, device_id=None) -> None:
+        if device_id is not None and not self.get_incident(incident_id, device_id=device_id):
+            raise ValueError("incident not found for this device")
         f = dict(fields)
         for k in self._INC_JSON:
             if k in f:
@@ -223,67 +250,111 @@ class Database:
         f["updated_at"] = utcnow_iso()
         self.update("incidents", "incident_id", incident_id, f)
 
-    def get_incident(self, incident_id: str) -> Optional[dict]:
-        rows = self.query("SELECT * FROM incidents WHERE incident_id=?", (incident_id,))
+    def get_incident(self, incident_id: str, device_id: Optional[str] = None) -> Optional[dict]:
+        sql, params = "SELECT * FROM incidents WHERE incident_id=?", [incident_id]
+        if device_id is not None:
+            sql += " AND device_id=?"; params.append(device_id)
+        rows = self.query(sql, params)
         return self._dec_incident(rows[0]) if rows else None
 
     def list_incidents(self, limit: int = 200, status: Optional[str] = None,
-                       severity: Optional[str] = None) -> list[dict]:
+                       severity: Optional[str] = None, device_id: Optional[str] = None) -> list[dict]:
         sql, p = "SELECT * FROM incidents WHERE 1=1", []
         if status:
             sql += " AND status=?"; p.append(status)
         if severity:
             sql += " AND severity=?"; p.append(severity)
+        if device_id is not None:
+            sql += " AND device_id=?"; p.append(device_id)
         rows = self.query(sql + " ORDER BY created_at DESC LIMIT ?", [*p, limit])
         return [self._dec_incident(r) for r in rows]
 
-    def find_open_incident(self, src_ip: str, since_iso: str) -> Optional[dict]:
-        rows = self.query(
-            "SELECT * FROM incidents WHERE src_ip=? AND status IN ('Open','Investigating') "
-            "AND updated_at>=? ORDER BY updated_at DESC LIMIT 1", (src_ip, since_iso))
+    def find_open_incident(self, src_ip: str, since_iso: str,
+                           device_id: Optional[str] = None) -> Optional[dict]:
+        sql = ("SELECT * FROM incidents WHERE src_ip=? AND status IN ('Open','Investigating') "
+               "AND updated_at>=?")
+        params = [src_ip, since_iso]
+        if device_id is not None:
+            sql += " AND device_id=?"; params.append(device_id)
+        rows = self.query(sql + " ORDER BY updated_at DESC LIMIT 1", params)
         return self._dec_incident(rows[0]) if rows else None
 
-    def link_events(self, incident_id: str, event_ids: list[str]) -> int:
-        """Link only events that exist in network_events (FK-safe)."""
+    def link_events(self, incident_id: str, event_ids: list[str],
+                    device_id: Optional[str] = None) -> int:
+        """Link existing events; scoped mode enforces matching incident and event ownership."""
         n = 0
         with self.connect() as c:
             for i in range(0, len(event_ids), 500):
                 chunk = event_ids[i:i + 500]
+                if not chunk:
+                    continue
                 marks = ",".join("?" for _ in chunk)
-                cur = c.execute(
-                    f"INSERT OR IGNORE INTO incident_events (incident_id, event_id) "
-                    f"SELECT ?, event_id FROM network_events WHERE event_id IN ({marks})",
-                    [incident_id, *chunk])
+                if device_id is None:
+                    sql = (f"INSERT OR IGNORE INTO incident_events (incident_id,event_id) "
+                           f"SELECT ?,event_id FROM network_events WHERE event_id IN ({marks})")
+                    params = [incident_id, *chunk]
+                else:
+                    sql = (f"INSERT OR IGNORE INTO incident_events (incident_id,event_id) "
+                           f"SELECT ?,e.event_id FROM network_events e JOIN incidents i "
+                           f"ON i.incident_id=? AND i.device_id=? "
+                           f"WHERE e.event_id IN ({marks}) AND e.device_id=?")
+                    params = [incident_id, incident_id, device_id, *chunk, device_id]
+                cur = c.execute(sql, params)
                 n += cur.rowcount
         return n
 
-    def incident_events(self, incident_id: str, limit: int = 200) -> list[dict]:
-        return self.query(
-            "SELECT e.* FROM incident_events ie JOIN network_events e ON e.event_id=ie.event_id "
-            "WHERE ie.incident_id=? ORDER BY e.timestamp LIMIT ?", (incident_id, limit))
+    def incident_events(self, incident_id: str, limit: int = 200,
+                        device_id: Optional[str] = None) -> list[dict]:
+        sql = ("SELECT e.* FROM incident_events ie JOIN network_events e "
+               "ON e.event_id=ie.event_id WHERE ie.incident_id=?")
+        params = [incident_id]
+        if device_id is not None:
+            sql += " AND e.device_id=?"; params.append(device_id)
+        return self.query(sql + " ORDER BY e.timestamp LIMIT ?", [*params, limit])
 
     # ---- email notifications ----
-    def list_notifications(self, limit: int = 200) -> list[dict]:
-        return self.query("SELECT * FROM email_notifications ORDER BY created_at DESC LIMIT ?", (limit,))
+    def list_notifications(self, limit: int = 200, device_id: Optional[str] = None) -> list[dict]:
+        if device_id is None:
+            return self.query("SELECT * FROM email_notifications ORDER BY created_at DESC LIMIT ?", (limit,))
+        return self.query("SELECT * FROM email_notifications WHERE incident_id IN "
+                          "(SELECT incident_id FROM incidents WHERE device_id=?) "
+                          "ORDER BY created_at DESC LIMIT ?", (device_id, limit))
 
     # ---- response actions ----
-    def get_action(self, action_id: str) -> Optional[dict]:
-        rows = self.query("SELECT * FROM response_actions WHERE action_id=?", (action_id,))
+    def get_action(self, action_id: str, device_id=None) -> Optional[dict]:
+        if device_id is None:
+            rows = self.query("SELECT * FROM response_actions WHERE action_id=?", (action_id,))
+        else:
+            rows = self.query(
+                "SELECT ra.* FROM response_actions ra "
+                "JOIN incidents i ON i.incident_id=ra.incident_id "
+                "WHERE ra.action_id=? AND i.device_id=?",
+                (action_id, device_id)
+            )
         return rows[0] if rows else None
 
-    def list_actions(self, limit: int = 200, status: Optional[str] = None) -> list[dict]:
+    def list_actions(self, limit: int = 200, status: Optional[str] = None,
+                     device_id: Optional[str] = None) -> list[dict]:
+        sql = "SELECT * FROM response_actions WHERE 1=1"
+        params = []
         if status:
-            return self.query("SELECT * FROM response_actions WHERE status=? ORDER BY created_at DESC LIMIT ?",
-                              (status, limit))
-        return self.query("SELECT * FROM response_actions ORDER BY created_at DESC LIMIT ?", (limit,))
+            sql += " AND status=?"; params.append(status)
+        if device_id is not None:
+            sql += " AND incident_id IN (SELECT incident_id FROM incidents WHERE device_id=?)"
+            params.append(device_id)
+        return self.query(sql + " ORDER BY created_at DESC LIMIT ?", [*params, limit])
 
     # ---- logs ----
-    def recent_activities(self, limit: int = 200, agent: Optional[str] = None) -> list[dict]:
+    def recent_activities(self, limit: int = 200, agent: Optional[str] = None,
+                          device_id: Optional[str] = None) -> list[dict]:
+        sql = "SELECT a.* FROM agent_activities a WHERE 1=1"
+        params = []
         if agent:
-            rows = self.query("SELECT * FROM agent_activities WHERE agent=? ORDER BY timestamp DESC LIMIT ?",
-                              (agent, limit))
-        else:
-            rows = self.query("SELECT * FROM agent_activities ORDER BY timestamp DESC LIMIT ?", (limit,))
+            sql += " AND a.agent=?"; params.append(agent)
+        if device_id is not None:
+            sql += " AND a.incident_id IN (SELECT incident_id FROM incidents WHERE device_id=?)"
+            params.append(device_id)
+        rows = self.query(sql + " ORDER BY a.timestamp DESC LIMIT ?", [*params, limit])
         for r in rows:
             r["details"] = json.loads(r["details"]) if r["details"] else {}
         return rows

@@ -29,9 +29,9 @@ class ThreatDetectionAgent(BaseAgent):
     def subscribe(self, cb: Callable[[Detection], None]) -> None:
         self._subs.append(cb)
 
-    def enqueue(self, batch: list) -> None:
+    def enqueue(self, batch: list, device_id: Optional[str] = None) -> None:
         try:
-            self._q.put_nowait(batch)
+            self._q.put_nowait((batch, device_id))
         except queue.Full:
             self.stats["dropped_batches"] += 1
 
@@ -47,8 +47,10 @@ class ThreatDetectionAgent(BaseAgent):
         self.log.info("Isolation Forest trained: %s", info)
 
     # core step (also called directly by tests)
-    def handle_batch(self, batch: list) -> list[Detection]:
+    def handle_batch(self, batch: list, device_id: Optional[str] = None) -> list[Detection]:
         dets = self.engine.process(batch)
+        for detection in dets:
+            detection.device_id = device_id
         self.stats["batches"] += 1
         self.stats["events_analyzed"] += len(batch)
         self._publish(dets)
@@ -72,7 +74,12 @@ class ThreatDetectionAgent(BaseAgent):
     def _loop(self) -> None:
         while not self._stop.is_set():
             try:
-                self.handle_batch(self._q.get(timeout=1.0))
+                item = self._q.get(timeout=1.0)
+                if isinstance(item, tuple) and len(item) == 2:
+                    batch, device_id = item
+                else:
+                    batch, device_id = item, None
+                self.handle_batch(batch, device_id=device_id)
             except queue.Empty:
                 try:
                     self._publish(self.engine.tick())
