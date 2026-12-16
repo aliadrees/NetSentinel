@@ -918,7 +918,7 @@ def p_live():
     if recent_packets and capture_is_live:
         map_mode = "LIVE CAPTURE"
         mode_color = "#36d1c4"
-    elif recent_packets and capture_running and capture_source == "PCAP REPLAY":
+    elif recent_packets and capture_source == "PCAP REPLAY":
         map_mode = "PCAP REPLAY"
         mode_color = "#e3b341"
     elif recent_packets:
