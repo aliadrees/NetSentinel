@@ -899,6 +899,8 @@ def p_live():
 
     monitor_status = (status.get("agents") or {}).get("monitoring", {})
     capture_running = bool(monitor_status.get("running"))
+    capture_source = monitor_status.get("source", "UNKNOWN")
+    capture_is_live = capture_running and capture_source == "LIVE INTERFACE"
     recent_packets = detector_valid_packets
     stored_packets = valid_packets
     map_packets = recent_packets if recent_packets else stored_packets
@@ -913,9 +915,15 @@ def p_live():
         if isinstance(row, dict) and row.get("src_ip")
     }
 
-    if recent_packets:
-        map_mode = "LIVE CAPTURE" if capture_running else "RECENT CAPTURE DATA"
-        mode_color = "#36d1c4" if capture_running else "#e3b341"
+    if recent_packets and capture_is_live:
+        map_mode = "LIVE CAPTURE"
+        mode_color = "#36d1c4"
+    elif recent_packets and capture_running and capture_source == "PCAP REPLAY":
+        map_mode = "PCAP REPLAY"
+        mode_color = "#e3b341"
+    elif recent_packets:
+        map_mode = "RECENT CAPTURE DATA"
+        mode_color = "#e3b341"
     elif stored_packets:
         map_mode = "STORED DATA REPLAY"
         mode_color = "#e3b341"
@@ -1040,6 +1048,30 @@ def p_live():
 
             svg_parts.append("</svg>")
             components.html("".join(svg_parts), height=490, scrolling=False)
+
+            # Explicit IP-pair view, aggregated from the same observed packet records.
+            connection_counts = {}
+            for packet in visible_packets:
+                key = (
+                    str(packet["src_ip"]),
+                    str(packet["dst_ip"]),
+                    str(packet.get("protocol") or "OTHER")
+                )
+                connection_counts[key] = connection_counts.get(key, 0) + 1
+            connection_rows = [
+                {
+                    "Source IP": src,
+                    "Destination IP": dst,
+                    "Protocol": protocol,
+                    "Packets": count,
+                    "Source Status": "SUSPICIOUS" if src in suspicious_ips else "Normal"
+                }
+                for (src, dst, protocol), count in sorted(
+                    connection_counts.items(), key=lambda item: item[1], reverse=True
+                )
+            ]
+            st.markdown("**Observed Source → Destination Connections**")
+            st.dataframe(pd.DataFrame(connection_rows), width="stretch", hide_index=True)
 
             st.caption(
                 f"Showing {len(visible_packets)} actual packet records across {len(endpoints)} endpoints. "
