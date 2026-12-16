@@ -1,3 +1,4 @@
+import queue
 import random
 
 from netsentinel import simulate as sim
@@ -104,3 +105,16 @@ def test_ip_classification():
     assert classify_ip("192.168.1.5") == "private (internal)" and classify_ip("10.1.2.3") == "private (internal)"
     assert classify_ip("93.184.216.34") == "public (external)" and classify_ip("127.0.0.1") == "loopback"
     assert classify_ip("203.0.113.7") == "special-use / reserved" and classify_ip("nonsense") == "unknown"
+
+
+
+def test_investigation_queue_overflow_is_counted(db, settings):
+    inv = InvestigationAgent(db, settings)
+    inv._q = queue.Queue(maxsize=1)
+    det = Detection("198.51.100.4", None, "volume", "Traffic Volume Anomaly", 0.2,
+                    {}, utcnow_iso(), utcnow_iso(), [])
+
+    inv.handle(det)
+    inv.handle(det)
+
+    assert inv.snapshot()["dropped_queue"] == 1
