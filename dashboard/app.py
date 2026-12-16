@@ -897,202 +897,161 @@ def p_live():
     st.divider()
     st.subheader("Animated Network Map")
 
+    monitor_status = (status.get("agents") or {}).get("monitoring", {})
+    capture_running = bool(monitor_status.get("running"))
+    recent_packets = detector_valid_packets
+    stored_packets = valid_packets
+    map_packets = recent_packets if recent_packets else stored_packets
+
+    # Suspicious IPs are derived from persisted incidents, not guessed by the map.
+    suspicious_rows = get("/api/suspicious-ips", [])
+    if not isinstance(suspicious_rows, list):
+        suspicious_rows = []
+    suspicious_ips = {
+        str(row.get("src_ip"))
+        for row in suspicious_rows
+        if isinstance(row, dict) and row.get("src_ip")
+    }
+
+    if recent_packets:
+        map_mode = "LIVE CAPTURE" if capture_running else "RECENT CAPTURE DATA"
+        mode_color = "#36d1c4" if capture_running else "#e3b341"
+    elif stored_packets:
+        map_mode = "STORED DATA REPLAY"
+        mode_color = "#e3b341"
+    else:
+        map_mode = "WAITING FOR PACKETS" if capture_running else "CAPTURE STOPPED"
+        mode_color = "#36d1c4" if capture_running else "#f85149"
+
+    st.markdown(
+        f'<div style="padding:10px 14px;border:1px solid {mode_color};'
+        f'border-radius:9px;background:#0b1727;color:{mode_color};font-weight:700">'
+        f'● {map_mode}</div>',
+        unsafe_allow_html=True
+    )
     st.caption(
-        "Visual replay of recently stored packet flows. "
-        "Each moving dot represents an actual captured packet record; "
-        "the animation does not generate network traffic."
+        "Live status comes from the local capture agent. The map animates stored packet records; "
+        "it does not create traffic. When live packets are unavailable, older records are labelled replay."
     )
 
-        # Prefer packets captured during the last 60 seconds.
-    # Fall back to the latest stored packet records if none are available.
-    map_packets = detector_valid_packets or valid_packets
+    map_kpis = st.columns(4)
+    map_kpis[0].metric("Packets in last 60 sec", len(recent_packets))
+    map_kpis[1].metric("Packets captured (session)", int(monitor_status.get("captured", 0) or 0))
+    map_kpis[2].metric("Packets stored (session)", int(monitor_status.get("stored", 0) or 0))
+    map_kpis[3].metric("Suspicious source IPs", len(suspicious_ips))
+
+    if auto:
+        st.caption(f"Dashboard refresh is ON (every {every} seconds). New packet records appear after the next refresh.")
+    else:
+        st.warning("Auto-refresh is OFF. Turn it on in the sidebar to update the map automatically.")
 
     if not map_packets:
         st.info(
-            "No real packet records available yet. "
-            "Start packet capture to populate the network map."
+            "No packet records are available yet. Start local packet capture and generate normal network activity."
         )
-
     else:
         recent = map_packets[:40]
-
         endpoints = []
-
         for packet in recent:
             for ip in (packet["src_ip"], packet["dst_ip"]):
                 if ip not in endpoints:
                     endpoints.append(ip)
-
         endpoints = endpoints[:12]
 
         visible_packets = [
             packet for packet in recent
-            if packet["src_ip"] in endpoints
-            and packet["dst_ip"] in endpoints
+            if packet["src_ip"] in endpoints and packet["dst_ip"] in endpoints
         ]
 
         if not visible_packets:
-            st.info(
-                "Not enough distinct endpoints to draw a network map."
-            )
-
+            st.info("Not enough distinct endpoints to draw a network map.")
         else:
-            width = 960
-            height = 480
-
-            cx = width / 2
-            cy = height / 2
-            radius = 175
-
+            width, height = 960, 480
+            cx, cy, radius = width / 2, height / 2, 175
             positions = {}
-
-            for i, ip in enumerate(endpoints):
-                angle = (
-                    -math.pi / 2
-                    + (2 * math.pi * i / max(len(endpoints), 1))
-                )
-
+            for idx, ip in enumerate(endpoints):
+                angle = -math.pi / 2 + (2 * math.pi * idx / max(len(endpoints), 1))
                 positions[ip] = (
                     cx + radius * math.cos(angle),
                     cy + radius * math.sin(angle)
                 )
 
-            svg_parts = [
-                f"""
+            svg_parts = [f"""
                 <svg xmlns="http://www.w3.org/2000/svg"
-                     xmlns:xlink="http://www.w3.org/1999/xlink"
-                     viewBox="0 0 {width} {height}"
-                     width="100%" height="480">
-
+                     viewBox="0 0 {width} {height}" width="100%" height="480">
                     <defs>
                         <filter id="glow">
-                            <feGaussianBlur stdDeviation="3"
-                                            result="blur"/>
-                            <feMerge>
-                                <feMergeNode in="blur"/>
-                                <feMergeNode in="SourceGraphic"/>
-                            </feMerge>
+                            <feGaussianBlur stdDeviation="3" result="blur"/>
+                            <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
                         </filter>
                     </defs>
-
-                    <rect width="100%" height="100%"
-                          rx="12" fill="#080f1d"/>
-
-                    <circle cx="{cx}" cy="{cy}" r="175"
-                            fill="none" stroke="#1b2a44"
-                            stroke-dasharray="5 8"/>
-
-                    <circle cx="{cx}" cy="{cy}" r="110"
-                            fill="none" stroke="#15253a"
-                            stroke-dasharray="3 9"/>
-
-                    <text x="{cx}" y="32"
-                          text-anchor="middle"
-                          fill="#8ba3c2"
-                          font-size="15">
-                        OBSERVED PACKET FLOWS
-                    </text>
-                """
-            ]
-
-            for packet in visible_packets:
-                src = packet["src_ip"]
-                dst = packet["dst_ip"]
-
-                x1, y1 = positions[src]
-                x2, y2 = positions[dst]
-
-                svg_parts.append(
-                    f"""
-                    <line x1="{x1:.1f}" y1="{y1:.1f}"
-                          x2="{x2:.1f}" y2="{y2:.1f}"
-                          stroke="#29415d"
-                          stroke-width="1.5"
-                          opacity="0.65"/>
-                    """
-                )
+                    <rect width="100%" height="100%" rx="12" fill="#080f1d"/>
+                    <circle cx="{cx}" cy="{cy}" r="175" fill="none"
+                            stroke="#1b2a44" stroke-dasharray="5 8"/>
+                    <circle cx="{cx}" cy="{cy}" r="110" fill="none"
+                            stroke="#15253a" stroke-dasharray="3 9"/>
+                    <text x="{cx}" y="32" text-anchor="middle"
+                          fill="#8ba3c2" font-size="15">OBSERVED PACKET FLOWS</text>
+            """]
 
             protocol_colors = {
-                "TCP": "#36d1c4",
-                "UDP": "#e3b341",
-                "ICMP": "#f0883e",
-                "ICMPv6": "#a78bfa",
-                "ARP": "#60a5fa",
-                "OTHER": "#a1a1aa"
+                "TCP": "#36d1c4", "UDP": "#e3b341", "ICMP": "#f0883e",
+                "ICMPv6": "#a78bfa", "ARP": "#60a5fa", "OTHER": "#a1a1aa"
             }
 
-            for i, packet in enumerate(visible_packets):
-                src = packet["src_ip"]
-                dst = packet["dst_ip"]
-
+            for packet in visible_packets:
+                src, dst = packet["src_ip"], packet["dst_ip"]
                 x1, y1 = positions[src]
                 x2, y2 = positions[dst]
-
-                color = protocol_colors.get(
-                    str(packet.get("protocol", "OTHER")),
-                    "#a1a1aa"
+                edge_color = "#f85149" if src in suspicious_ips else "#29415d"
+                svg_parts.append(
+                    f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" '
+                    f'stroke="{edge_color}" stroke-width="2" opacity="0.75"/>'
                 )
 
-                svg_parts.append(
-                    f"""
-                    <circle r="4.5"
-                            fill="{color}"
-                            filter="url(#glow)">
-                        <animateMotion
-                            dur="{2.5 + (i % 4) * 0.4:.1f}s"
-                            begin="{(i % 12) * 0.15:.2f}s"
+            for idx, packet in enumerate(visible_packets):
+                src, dst = packet["src_ip"], packet["dst_ip"]
+                x1, y1 = positions[src]
+                x2, y2 = positions[dst]
+                color = "#f85149" if src in suspicious_ips else protocol_colors.get(
+                    str(packet.get("protocol", "OTHER")), "#a1a1aa"
+                )
+                svg_parts.append(f"""
+                    <circle r="4.5" fill="{color}" filter="url(#glow)">
+                        <animateMotion dur="{2.5 + (idx % 4) * 0.4:.1f}s"
+                            begin="{(idx % 12) * 0.15:.2f}s"
                             repeatCount="indefinite"
                             path="M {x1:.1f},{y1:.1f} L {x2:.1f},{y2:.1f}"/>
                     </circle>
-                    """
-                )
+                """)
 
             for ip, (x, y) in positions.items():
                 safe_ip = html.escape(str(ip))
-
-                svg_parts.append(
-                    f"""
+                is_suspicious = ip in suspicious_ips
+                node_color = "#f85149" if is_suspicious else "#36d1c4"
+                node_fill = "#3b1720" if is_suspicious else "#102b3c"
+                svg_parts.append(f"""
                     <circle cx="{x:.1f}" cy="{y:.1f}" r="13"
-                            fill="#102b3c"
-                            stroke="#36d1c4"
-                            stroke-width="2"/>
-
-                    <circle cx="{x:.1f}" cy="{y:.1f}" r="4"
-                            fill="#36d1c4"/>
-
-                    <text x="{x:.1f}" y="{y + 30:.1f}"
-                          text-anchor="middle"
-                          fill="#dbe5f3"
-                          font-size="12"
-                          font-family="monospace">
-                        {safe_ip}
-                    </text>
-                    """
-                )
+                            fill="{node_fill}" stroke="{node_color}" stroke-width="2"/>
+                    <circle cx="{x:.1f}" cy="{y:.1f}" r="4" fill="{node_color}"/>
+                    <text x="{x:.1f}" y="{y + 30:.1f}" text-anchor="middle"
+                          fill="#dbe5f3" font-size="12" font-family="monospace">{safe_ip}</text>
+                """)
 
             svg_parts.append("</svg>")
-
-            svg = "".join(svg_parts)
-
-            components.html(
-                svg,
-                height=490,
-                scrolling=False
-            )
+            components.html("".join(svg_parts), height=490, scrolling=False)
 
             st.caption(
-                f"Showing {len(visible_packets)} observed packet records "
-                f"across {len(endpoints)} endpoints."
+                f"Showing {len(visible_packets)} actual packet records across {len(endpoints)} endpoints. "
+                f"{len(suspicious_ips)} source IP(s) with recorded incidents are highlighted red."
             )
-
             st.markdown(
-                """
-                <span style="color:#36d1c4">● TCP</span> &nbsp;
-                <span style="color:#e3b341">● UDP</span> &nbsp;
-                <span style="color:#f0883e">● ICMP</span> &nbsp;
-                <span style="color:#a78bfa">● ICMPv6</span> &nbsp;
-                <span style="color:#60a5fa">● ARP</span>
-                """,
+                '<span style="color:#36d1c4">● Normal TCP</span> &nbsp; '
+                '<span style="color:#e3b341">● UDP</span> &nbsp; '
+                '<span style="color:#f0883e">● ICMP</span> &nbsp; '
+                '<span style="color:#a78bfa">● ICMPv6</span> &nbsp; '
+                '<span style="color:#60a5fa">● ARP</span> &nbsp; '
+                '<span style="color:#f85149">● Suspicious source</span>',
                 unsafe_allow_html=True
             )
 
