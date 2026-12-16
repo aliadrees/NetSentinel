@@ -64,7 +64,7 @@ class InvestigationAgent(BaseAgent):
         self._q: queue.Queue = queue.Queue(maxsize=1000)
         self._subs: list[Callable[[dict, str, Optional[str]], None]] = []
         self._thread: Optional[threading.Thread] = None
-        self.stats = {"investigated": 0, "incidents_created": 0, "incidents_updated": 0, "below_threshold": 0}
+        self.stats = {"investigated": 0, "incidents_created": 0, "incidents_updated": 0, "below_threshold": 0, "dropped_queue": 0}
 
     def subscribe(self, cb: Callable[[dict, str, Optional[str]], None]) -> None:
         """cb(incident, change, previous_severity); change in created|escalated|updated."""
@@ -74,6 +74,7 @@ class InvestigationAgent(BaseAgent):
         try:
             self._q.put_nowait(det)
         except queue.Full:
+            self.stats["dropped_queue"] += 1
             self.log.warning("investigation queue full; detection dropped")
 
     # ------------------------------------------------------------------ evidence gathering
