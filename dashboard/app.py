@@ -752,7 +752,7 @@ def p_live():
         attacker = "Monitoring network"
         target = "Protected endpoints"
 
-        status = "NO ACTIVE TCP SYN ATTACK"
+        syn_status_label = "NO ACTIVE TCP SYN ATTACK"
         status_color = "#22c55e"
         animation_class = "syn-monitor"
 
@@ -843,7 +843,7 @@ def p_live():
         </style>
 
         <div class="syn-panel">
-            <div class="syn-status">{status}</div>
+            <div class="syn-status">{syn_status_label}</div>
 
             <div class="syn-lane">
                 <div class="syn-node">
