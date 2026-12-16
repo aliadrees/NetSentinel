@@ -744,7 +744,7 @@ def p_live():
         attacker = html.escape(str(latest["Source IP"]))
         target = html.escape(str(latest["Target IP"]))
 
-        status = "TCP SYN PORT SCAN DETECTED"
+        syn_status_label = "TCP SYN PORT SCAN DETECTED"
         status_color = "#ff4141"
         animation_class = "syn-active"
 
