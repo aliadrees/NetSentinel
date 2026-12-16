@@ -226,6 +226,8 @@ class Orchestrator:
             return bool(t and t.is_alive())
         agents = {
             "monitoring": {"running": self.monitor.is_running() if self.monitor else False,
+                           "source": ("PCAP REPLAY" if self.monitor.offline else "LIVE INTERFACE")
+                                     if self.monitor else "STOPPED",
                            "error": self.capture_error, **(self.monitor.snapshot() if self.monitor else {})},
             "threat_detection": {"running": alive(self.detector), **self.detector.snapshot()},
             "investigation": {"running": alive(self.investigator), **self.investigator.snapshot()},
